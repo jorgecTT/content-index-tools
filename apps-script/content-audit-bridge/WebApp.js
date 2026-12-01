@@ -1,13 +1,18 @@
 /**
  * ================================================================
  * Content Audit — Web App  (Piece 2 of 2: serves the Sheet as JSON)
- * v1.9.9
+ * v1.10.0
  * ================================================================
  * Lives in the SAME Apps Script project as CorpusSync.gs.
  * Reuses COLUMNS, getSheet_, and getProp_ from that file — do not
  * redeclare them here. Also reuses TRACKER_TAB_NAME and
  * TRACKER_COLUMNS from LocalizationTracker.gs (v1.4.0), and
  * slugAliasAdd_ from SlugAliases.gs (v1.0.0 — REQUIRED).
+ *
+ * v1.10.0: mode=full and mode=search see the WHOLE text of long docs.
+ *   CorpusSync.gs v1.6.0 keeps the first 48,000 characters in the fullText
+ *   cell and the rest in the fulltext_overflow tab; both readers join them
+ *   back (readOverflowMap_ in CorpusSync.gs). mode=list is unchanged.
  *
  * v1.9.9: mode=glossary also returns, per term, the fields of the
  *   glossary_extra tab (GlossaryDoc.gs): kind (product/ui/term/category),
@@ -665,6 +670,7 @@ function readFullByIds_(sheet, ids) {
   ids.forEach(function (id) { want[id] = true; });
 
   var values = sheet.getRange(2, 1, lastRow - 1, COLUMNS.length).getValues();
+  var overflow = readOverflowMap_(sheet.getParent());   // v1.10.0
   var out = [];
   for (var r = 0; r < values.length; r++) {
     var row = values[r];
@@ -674,6 +680,7 @@ function readFullByIds_(sheet, ids) {
     for (var c = 0; c < COLUMNS.length; c++) {
       obj[COLUMNS[c]] = row[c];
     }
+    if (overflow[docId]) obj.fullText = String(obj.fullText || '') + overflow[docId];
     out.push(obj);
   }
   return out;
@@ -769,6 +776,7 @@ function searchCorpus_(sheet, query, languageFilter) {
   var PHRASE_BONUS = 2;
 
   var values = sheet.getRange(2, 1, lastRow - 1, COLUMNS.length).getValues();
+  var overflow = readOverflowMap_(sheet.getParent());   // v1.10.0
   var out = [];
 
   for (var r = 0; r < values.length; r++) {
@@ -783,7 +791,7 @@ function searchCorpus_(sheet, query, languageFilter) {
     var headings = String(row[idx.headings] || '');
     var concepts = String(row[idx.concepts] || '');
     var aliases = String(row[idx.aliases] || '');
-    var fullText = String(row[idx.fullText] || '');
+    var fullText = String(row[idx.fullText] || '') + (overflow[row[idx.docId]] || '');
 
     var fields = [
       { name: 'title',    norm: normalize_(title),    w: W_TITLE },

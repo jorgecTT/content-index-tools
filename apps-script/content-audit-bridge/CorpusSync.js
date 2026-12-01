@@ -1,12 +1,32 @@
 /**
  * ================================================================
  * Content Audit — Corpus Sync  (Piece 1 of 2: the Drive→Sheet sync)
- * v1.5.1
+ * v1.6.0
  * ================================================================
  * Reads the HC + KA Google Docs and caches them into ONE Google Sheet.
  * NO AI, NO API key for Gemini — just Drive reads + Sheet writes.
  * (v1.5.x adds ONE outbound call to the Contentful Delivery API to
  *  fetch the language-agnostic article name; see below.)
+ *
+ * v1.6.0 changes (long docs are no longer cut off):
+ *   - A Sheets cell holds at most 50,000 characters, so the fullText
+ *     cell keeps the first 48,000 (MAX_CELL_CHARS) as before. Until now
+ *     the rest was DROPPED: 26 long KAs (Admin Tool, Salesforce cases,
+ *     Genesys...) lost their end in the corpus, corpus_full.json and
+ *     the auditor.
+ *   - NEW tab 'fulltext_overflow' (docId, part, text) holds the rest of
+ *     each long doc in pieces of up to 45,000 characters (part 2, 3...). The
+ *     corpus tab and its columns do NOT change, so every reader that
+ *     only needs the start keeps working as it is.
+ *   - WebApp.js (mode=full and mode=search) and build_corpus.py (the
+ *     GitHub mirror) join the pieces back, so they see the whole doc.
+ *   - wordCount now counts the whole doc, not just the first 48,000.
+ *   - A doc that gets shorter, errors, or is removed has its pieces
+ *     cleared, so no old text is left behind.
+ *   - NEW one-time backfillLongTextOnce(): rewrites the docs that are
+ *     at the 48,000 limit today so their pieces get written. Re-run it
+ *     until it says 0 left. longTextStatus() shows the numbers and
+ *     changes nothing.
  *
  * v1.5.1 changes (hardening, no change to how your data is written):
  *   - The Contentful query is now identical to the URL verified working
@@ -110,6 +130,10 @@ var MAX_RUNTIME_MS = 4.5 * 60 * 1000;   // stop at 4.5 min, reschedule
 
 // Google Sheets cell hard limit is 50,000 chars; keep a safety margin.
 var MAX_CELL_CHARS = 48000;
+// v1.6.0: the rest of a long doc goes to this tab, in pieces of this size.
+var OVERFLOW_TAB = 'fulltext_overflow';
+var OVERFLOW_CHUNK = 45000;
+var OVERFLOW_COLUMNS = ['docId', 'part', 'text'];
 
 // The Sheet columns, in order. fullText stays second-to-last; translationKey
 // is appended LAST (v1.5.0) so NO existing column position changes.
@@ -243,11 +267,13 @@ function nightlySync() {
 
   // Remove rows for docs that no longer exist in either folder.
   var removeIndices = [];
+  var removedIds = [];
   Object.keys(known).forEach(function (id) {
-    if (!seen[id]) removeIndices.push(known[id].rowIndex);
+    if (!seen[id]) { removeIndices.push(known[id].rowIndex); removedIds.push(id); }
   });
   removeIndices.sort(function (a, b) { return b - a; });
   removeIndices.forEach(function (idx) { removeRow_(sheet, idx); });
+  removedIds.forEach(function (id) { writeOverflow_(sheet.getParent(), id, []); });
   var removed = removeIndices.length;
 
   Logger.log('Nightly sync — written: ' + written + ', removed: ' + removed +
@@ -628,6 +654,7 @@ function fixMetadataOnce() {
 function writeDoc_(file, folder, sheet) {
   var fields = extractFields_(file, folder, sheet);
   writeRowPreserving_(sheet, fields);
+  writeOverflow_(sheet.getParent(), fields.docId, fields.overflowParts || []);
 }
 
 // Write a row, but carry over PRESERVED_COLUMNS from the existing row (if any)
@@ -668,13 +695,20 @@ function extractFields_(file, folder, sheet) {
   var doc = DocumentApp.openById(docId);
   var body = doc.getBody();
 
-  var fullText = body.getText() || '';
-  if (fullText.length > MAX_CELL_CHARS) fullText = fullText.slice(0, MAX_CELL_CHARS);
+  var wholeText = body.getText() || '';
+  var fullText = wholeText;
+  var overflowParts = [];
+  if (wholeText.length > MAX_CELL_CHARS) {
+    // v1.6.0: the cell keeps about the first 48,000; the rest goes to fulltext_overflow.
+    var cut = safeCut_(wholeText, MAX_CELL_CHARS);
+    fullText = wholeText.slice(0, cut);
+    overflowParts = splitOverflow_(wholeText.slice(cut));
+  }
 
   var headings = collectHeadings_(body);
   if (headings.length > MAX_CELL_CHARS) headings = headings.slice(0, MAX_CELL_CHARS);
 
-  var wordCount = fullText ? fullText.split(/\s+/).filter(Boolean).length : 0;
+  var wordCount = wholeText ? wholeText.split(/\s+/).filter(Boolean).length : 0;
 
   // translationKey: only compute (i.e. call Contentful) for HC docs that don't
   // already have a key in the sheet. writeRowPreserving_ will carry an existing
@@ -718,7 +752,8 @@ function extractFields_(file, folder, sheet) {
     // translationKey) is carried over from the existing row by
     // writeRowPreserving_() when not freshly provided here.
     translationKey: translationKey,
-    fullText: fullText
+    fullText: fullText,
+    overflowParts: overflowParts   // not a column; written by writeDoc_
   };
 }
 
@@ -898,6 +933,7 @@ function upsertError_(sheet, file, folder, message) {
       status: 'ERROR: ' + message, translationKey: '', fullText: ''
     };
     writeRowPreserving_(sheet, f);
+    writeOverflow_(sheet.getParent(), f.docId, []);   // no stale pieces on an error row
   } catch (e) { /* non-fatal */ }
 }
 
@@ -914,6 +950,157 @@ function findRow_(sheet, docId) {
 
 function removeRow_(sheet, rowIndex) {
   sheet.deleteRow(rowIndex);
+}
+
+
+/* ================================================================
+ * v1.6.0 — LONG DOCS: the fulltext_overflow tab
+ * ================================================================ */
+
+// Where to cut `text` at or just before `limit`, so the next piece doesn't
+// start with = + - @ (Sheets would read a cell that starts so as a formula).
+// Moves back at most 100 characters; nothing is added or lost.
+function safeCut_(text, limit) {
+  var cut = Math.min(limit, text.length);
+  while (cut < text.length && cut > limit - 100 && /[=+\-@]/.test(text.charAt(cut))) cut--;
+  if (cut <= limit - 100) cut = Math.min(limit, text.length);   // a run of signs: plain cut
+  return cut;
+}
+
+// Cut the text past the first cell into pieces of up to 45,000 characters.
+function splitOverflow_(rest) {
+  var parts = [];
+  var i = 0;
+  while (i < rest.length) {
+    var end = (rest.length - i > OVERFLOW_CHUNK) ? i + safeCut_(rest.slice(i), OVERFLOW_CHUNK) : rest.length;
+    if (end <= i) end = Math.min(i + OVERFLOW_CHUNK, rest.length);
+    parts.push(rest.slice(i, end));
+    i = end;
+  }
+  return parts;
+}
+
+// The overflow tab, created with its header the first time it's needed.
+function getOverflowSheet_(ss, create) {
+  var sh = ss.getSheetByName(OVERFLOW_TAB);
+  if (!sh && create) {
+    sh = ss.insertSheet(OVERFLOW_TAB);
+    sh.getRange(1, 1, 1, OVERFLOW_COLUMNS.length).setValues([OVERFLOW_COLUMNS]);
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+// Replace every piece stored for docId with `parts` (part 2, 3, ...).
+// An empty `parts` just clears the doc's old pieces. Cheap when nothing changes.
+function writeOverflow_(ss, docId, parts) {
+  var sh = getOverflowSheet_(ss, parts.length > 0);
+  if (!sh) return;   // no tab yet and nothing to write
+  var lastRow = sh.getLastRow();
+  if (lastRow >= 2) {
+    var ids = sh.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (var r = ids.length - 1; r >= 0; r--) {   // bottom up, so row numbers stay right
+      if (ids[r][0] === docId) sh.deleteRow(r + 2);
+    }
+  }
+  if (parts.length === 0) return;
+  var rows = parts.map(function (text, i) { return [docId, i + 2, text]; });
+  var start = sh.getLastRow() + 1;
+  var need = start + rows.length - 1 - sh.getMaxRows();
+  if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need);   // deleteRow shrinks the tab
+  var range = sh.getRange(start, 1, rows.length, OVERFLOW_COLUMNS.length);
+  // Plain text, so Sheets never turns a piece into a number or a date.
+  sh.getRange(start, 3, rows.length, 1).setNumberFormat('@');
+  range.setValues(rows);
+}
+
+// docId -> the rest of the text, pieces joined in order. Used by WebApp.js.
+function readOverflowMap_(ss) {
+  var sh = getOverflowSheet_(ss, false);
+  var map = {};
+  if (!sh || sh.getLastRow() < 2) return map;
+  var rows = sh.getRange(2, 1, sh.getLastRow() - 1, OVERFLOW_COLUMNS.length).getValues();
+  rows.sort(function (a, b) { return Number(a[1]) - Number(b[1]); });
+  rows.forEach(function (row) {
+    var id = row[0];
+    if (!id) return;
+    map[id] = (map[id] || '') + String(row[2] || '');
+  });
+  return map;
+}
+
+// Rows whose fullText cell is at the 48,000 limit (within 100, see safeCut_).
+function rowsAtLimit_(sheet) {
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  var idCol = COLUMNS.indexOf('docId') + 1;
+  var ftCol = COLUMNS.indexOf('fullText') + 1;
+  var ids = sheet.getRange(2, idCol, lastRow - 1, 1).getValues();
+  var fts = sheet.getRange(2, ftCol, lastRow - 1, 1).getValues();
+  var out = [];
+  for (var r = 0; r < ids.length; r++) {
+    if (ids[r][0] && String(fts[r][0] || '').length >= MAX_CELL_CHARS - 100) out.push(ids[r][0]);
+  }
+  return out;
+}
+
+/**
+ * ONE-TIME (v1.6.0): write the missing end of every long doc.
+ * Rewrites only the docs at the 48,000 limit that don't have pieces yet,
+ * the same way the nightly sync does. Stops before the 6-minute limit;
+ * run it again until the log says "0 left". Safe to re-run.
+ */
+function backfillLongTextOnce() {
+  var startTime = Date.now();
+  var sheet = getSheet_();
+  var ss = sheet.getParent();
+  var have = readOverflowMap_(ss);
+  var checked = checkedLongIds_();
+  var pending = rowsAtLimit_(sheet).filter(function (id) { return !have[id] && !checked[id]; });
+  var folderOf = {};
+  listAllDocs_().forEach(function (e) { folderOf[e.file.getId()] = e; });
+
+  var done = 0, errors = 0;
+  for (var i = 0; i < pending.length; i++) {
+    if (Date.now() - startTime > MAX_RUNTIME_MS) break;
+    var entry = folderOf[pending[i]];
+    if (!entry) continue;   // doc no longer in the folders; the nightly sync removes it
+    try {
+      writeDoc_(entry.file, entry.folder, sheet);
+      checked[pending[i]] = true;   // a doc that fits whole needs no pieces; don't redo it
+      done++;
+    } catch (err) {
+      errors++;
+      Logger.log('backfillLongTextOnce: ' + pending[i] + ' failed: ' + err);
+    }
+  }
+  PropertiesService.getScriptProperties().setProperty('LONGTEXT_CHECKED', JSON.stringify(Object.keys(checked)));
+  var left = pending.length - done - errors;
+  Logger.log('backfillLongTextOnce: written ' + done + ', errors ' + errors + ', ' + left + ' left' +
+             (left > 0 ? ' (run it again)' : ' (done)'));
+}
+
+// docIds backfillLongTextOnce already rewrote (kept in a Script Property).
+function checkedLongIds_() {
+  var out = {};
+  try {
+    JSON.parse(getProp_('LONGTEXT_CHECKED', '[]')).forEach(function (id) { out[id] = true; });
+  } catch (e) { /* bad value: start over */ }
+  return out;
+}
+
+/** Shows how many docs are long and how many have their end stored. Changes nothing. */
+function longTextStatus() {
+  var sheet = getSheet_();
+  var atLimit = rowsAtLimit_(sheet);
+  var have = readOverflowMap_(sheet.getParent());
+  var checked = checkedLongIds_();
+  var missing = atLimit.filter(function (id) { return !have[id] && !checked[id]; });
+  var withPieces = atLimit.filter(function (id) { return !!have[id]; }).length;
+  Logger.log('Docs at the 48,000 limit: ' + atLimit.length +
+             '. With the rest stored in fulltext_overflow: ' + withPieces +
+             '. Checked and complete as they are: ' + (atLimit.length - withPieces - missing.length) +
+             '. Missing: ' + missing.length + (missing.length ? ' -> run backfillLongTextOnce()' : ''));
 }
 
 
