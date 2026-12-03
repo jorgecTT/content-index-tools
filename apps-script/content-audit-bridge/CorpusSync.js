@@ -1,12 +1,18 @@
 /**
  * ================================================================
  * Content Audit — Corpus Sync  (Piece 1 of 2: the Drive→Sheet sync)
- * v1.6.0
+ * v1.7.0
  * ================================================================
  * Reads the HC + KA Google Docs and caches them into ONE Google Sheet.
  * NO AI, NO API key for Gemini — just Drive reads + Sheet writes.
  * (v1.5.x adds ONE outbound call to the Contentful Delivery API to
  *  fetch the language-agnostic article name; see below.)
+ *
+ * v1.7.0 changes (Dec 2026, KA folders split by team):
+ *   - The KA Docs now live in "Published: General KAs" and "Published: T&S KAs".
+ *     The sync reads both, plus the old "Published" folder while it empties,
+ *     so a Doc that moves between them keeps its row.
+ *   - auditFolders() lists every KA folder.
  *
  * v1.6.0 changes (long docs are no longer cut off):
  *   - A Sheets cell holds at most 50,000 characters, so the fullText
@@ -112,7 +118,12 @@
 
 // ====== CONFIG (the folders this reads — never writes to them) ======
 var HC_FOLDER_ID = '1Eh0jaXmPFWx-YjntLh73xxdWni32IeqP';   // Help Center
-var KA_FOLDER_ID = '1y-wucQGJ2i0y3VSfr1Hv4v-AK5GcNNQf';   // Knowledge Articles (Shared Drive)
+// Knowledge Articles (Shared Drive). Since Dec 2026 one folder per access group.
+var KA_FOLDER_IDS = [
+  '12FyeZkbrzSBW6kuzvjQs72Mg3QvVts13',   // Published: General KAs (Support Ops, GTM)
+  '1LRMS2P9NnVaIJ89f89ppwUuuDdVOf0fk',   // Published: T&S KAs
+  '1y-wucQGJ2i0y3VSfr1Hv4v-AK5GcNNQf'    // old "Published" (empty once KA Sync moves the Docs)
+];
 
 // The corpus Sheet (used by applySeedOnce to find the topics_seed tab).
 var CORPUS_SHEET_ID_LITERAL = '16X-I4oT-W96XTwx1qs7ErqTAT6sJI7du3_vnYFp9MIo';
@@ -820,8 +831,15 @@ function parseFileName_(name) {
 function listAllDocs_() {
   var out = [];
   collectDocs_(HC_FOLDER_ID, 'HC', out);
-  collectDocs_(KA_FOLDER_ID, 'KA', out);
-  return out;
+  KA_FOLDER_IDS.forEach(function (id) { collectDocs_(id, 'KA', out); });
+  // A Doc in two KA folders for a moment (or a shortcut to one) counts once.
+  var seen = {};
+  return out.filter(function (e) {
+    var id = e.file.getId();
+    if (seen[id]) return false;
+    seen[id] = true;
+    return true;
+  });
 }
 
 function collectDocs_(folderId, label, out) {
@@ -853,8 +871,7 @@ function collectDocs_(folderId, label, out) {
 function auditFolders() {
   var targets = [
     { id: HC_FOLDER_ID, label: 'HC' },
-    { id: KA_FOLDER_ID, label: 'KA' }
-  ];
+  ].concat(KA_FOLDER_IDS.map(function (id, i) { return { id: id, label: 'KA ' + (i + 1) }; }));
   targets.forEach(function (t) {
     var folder = DriveApp.getFolderById(t.id);
     var it = folder.getFiles();

@@ -1,5 +1,5 @@
 /**
- * KA Sync v2 — Google Apps Script backend (v2.9.6)
+ * KA Sync v2 — Google Apps Script backend (v2.10.0)
  *
  * PRODUCTION backend for the simplified architecture:
  *
@@ -26,6 +26,17 @@
  *   - "Current refresh" date uses Pacific time instead of UTC.
  *   - NEW: weekly Content Index audit (action 'audit'), written to the
  *     ka_audit tab, logged in ka_audit_log and emailed; weekly reminder.
+ *
+ * v2.10.0 (Dec 2026)
+ *   - The KA Docs now live in two folders, so the Trust & Safety KAs can have
+ *     their own access: "Published: General KAs" (Support Ops, GTM) and
+ *     "Published: T&S KAs". New Docs go to their team's folder.
+ *   - Finding a Doc, the audit, the weekly report, the dashboard and Archive
+ *     read both folders (plus the old "Published" folder while it empties).
+ *   - Archive moves a Doc out of whichever KA folder it is in.
+ *   - An Update on a Doc still in the old folder moves it to its team's folder.
+ *   - NEW previewKaMove() / moveKaDocsToTeamFolders(): run once in the editor
+ *     to move every Doc from the old folder. Safe to run again.
  *
  * v2.9.6
  *   - audit: NEW status NO_HEADER ("Doc missing gray KA info"): the Doc has no
@@ -185,8 +196,24 @@
 
 // ─── CONFIG ────────────────────────────────────────────────────────────────
 
-// PRODUCTION KA Docs folder (Shared Drive) — same as the old systems.
-var KA_FOLDER_ID = '1y-wucQGJ2i0y3VSfr1Hv4v-AK5GcNNQf';
+// PRODUCTION KA Docs folders (Shared Drive). Since Dec 2026 the Trust & Safety
+// KAs have their own folder so T&S can have its own access.
+var KA_GENERAL_FOLDER_ID = '12FyeZkbrzSBW6kuzvjQs72Mg3QvVts13'; // Published: General KAs (Support Ops, GTM)
+var KA_TS_FOLDER_ID      = '1LRMS2P9NnVaIJ89f89ppwUuuDdVOf0fk'; // Published: T&S KAs
+var KA_OLD_FOLDER_ID     = '1y-wucQGJ2i0y3VSfr1Hv4v-AK5GcNNQf'; // old "Published": empty after moveKaDocsToTeamFolders()
+// Every folder that holds published KA Docs. Reads use all of them.
+var KA_FOLDER_IDS = [KA_GENERAL_FOLDER_ID, KA_TS_FOLDER_ID, KA_OLD_FOLDER_ID];
+
+/** The folder a team's Docs go in: T&S has its own, every other team goes to General. */
+function kaFolderForTeam(team) {
+  var t = String(team || '').trim();
+  return (t === 'Trust & Safety' || t === 'T&S') ? KA_TS_FOLDER_ID : KA_GENERAL_FOLDER_ID;
+}
+
+/** Drive query part that matches a Doc in any KA folder. */
+function _inKaFoldersQuery() {
+  return '(' + KA_FOLDER_IDS.map(function (id) { return "'" + id + "' in parents"; }).join(' or ') + ')';
+}
 
 // 'Sales' stays ONLY so old filenames still infer correctly on update;
 // new Docs use GTM. Order matters: inference checks in order.
@@ -197,7 +224,7 @@ var PAGE_HEADER_STYLE = { font: 'Montserrat', size: 8, color: '#999999' };
 
 // Dates written into Docs, the audit tab and emails.
 var LOCAL_TZ = 'America/Los_Angeles';
-var CODE_VERSION = '2.9.3';
+var CODE_VERSION = '2.10.0';
 var CODE_ACTIONS = ['checkKA', 'sync', 'archive', 'audit', 'auditDocs', 'weekly', 'version'];
 
 // The secret lives in Script Properties, never in the code.
@@ -398,6 +425,8 @@ function handleSync(req, t0) {
     Drive.Files.update({ title: filename }, fileId, blobU, {
       convert: true, supportsAllDrives: true,
     });
+    // A Doc still in the old folder moves to its team's folder on its next Update.
+    try { _moveFromOldFolder(fileId, audience); } catch (eMv) {}
   } else {
     var audienceC = req.audience && KNOWN_AUDIENCES.indexOf(req.audience) !== -1
       ? req.audience : (req.audience || 'general');
@@ -407,7 +436,7 @@ function handleSync(req, t0) {
     var created = Drive.Files.insert({
       title: filename,
       mimeType: 'application/vnd.google-apps.document',
-      parents: [{ id: KA_FOLDER_ID }],
+      parents: [{ id: kaFolderForTeam(audienceC) }],
     }, blobC, { convert: true, supportsAllDrives: true });
     fileId = created.id;
   }
@@ -563,9 +592,11 @@ function _headerTextOf(fileId) {
 }
 
 function _kaDocsInFolder() {
-  var out = [];
-  var it = DriveApp.getFolderById(KA_FOLDER_ID).getFilesByType(MimeType.GOOGLE_DOCS);
-  while (it.hasNext()) out.push(it.next());
+  var out = [], seen = {};
+  KA_FOLDER_IDS.forEach(function (folderId) {
+    var it = DriveApp.getFolderById(folderId).getFilesByType(MimeType.GOOGLE_DOCS);
+    while (it.hasNext()) { var f = it.next(); if (!seen[f.getId()]) { seen[f.getId()] = true; out.push(f); } }
+  });
   return out;
 }
 
@@ -840,7 +871,7 @@ function findDocByKaIdOrUrl(targetKaId, targetUrl) {
     // Drive API v2 surface (required for convert:true on insert/update):
     // list uses maxResults and returns `items`.
     var resp = Drive.Files.list({
-      q: "'" + KA_FOLDER_ID + "' in parents and mimeType='application/vnd.google-apps.document' and trashed=false",
+      q: _inKaFoldersQuery() + " and mimeType='application/vnd.google-apps.document' and trashed=false",
       fields: 'nextPageToken, items(id, title, description, modifiedDate)',
       maxResults: 100, pageToken: pageToken,
       supportsAllDrives: true, includeItemsFromAllDrives: true,
@@ -954,6 +985,15 @@ function _teamFromTitle(title) {
   if (!m) return '';
   var t = m[1].trim();
   return TEAM_ALIASES[t] || t;
+}
+
+/** Docs of every published KA folder, each Doc once. */
+function _auditKaDocs() {
+  var out = [], seen = {};
+  KA_FOLDER_IDS.forEach(function (id) {
+    _auditDocs(id).forEach(function (d) { if (!seen[d.docId]) { seen[d.docId] = true; out.push(d); } });
+  });
+  return out;
 }
 
 /** Docs of one folder with what the audit needs. */
@@ -1134,7 +1174,7 @@ function _validateAuditRequest(req) {
 
 // Read-only: which KA (URL Name) each published Doc belongs to, per team.
 function handleAuditDocs() {
-  var docs = _auditDocs(KA_FOLDER_ID).map(function (d) {
+  var docs = _auditKaDocs().map(function (d) {
     return { team: TEAM_ALIASES[d.team] || d.team, slug: d.slug, kaId: d.kaId };
   });
   return { ok: true, docs: docs };
@@ -1161,7 +1201,7 @@ function handleAudit(req) {
   var problem = _validateAuditRequest(req);
   if (problem) return { ok: false, code: 'BAD_REQUEST', error: problem };
 
-  var pubDocs = _auditDocs(KA_FOLDER_ID);
+  var pubDocs = _auditKaDocs();
   var arcDocs = _auditDocs(ARCHIVED_FOLDER_ID);
   var noHeaderIds = _savedNoHeaderIds();
   var result = runAudit(req.reports, req.published || [], pubDocs, arcDocs, {
@@ -1427,7 +1467,7 @@ function handleWeekly(req) {
   var snap = _readWeeklySnapshot(ss);
   var win = _weeklyWindow(snap, nowMs);
   var docs = [];
-  try { docs = _auditDocs(KA_FOLDER_ID); } catch (e) {}
+  try { docs = _auditKaDocs(); } catch (e) {}
   var result = runWeekly(published, archived, win.baseline, docs, win.sinceMs, nowMs);
 
   var fmt = function (t) { return t ? Utilities.formatDate(new Date(t), LOCAL_TZ, 'yyyy-MM-dd HH:mm') : ''; };
@@ -2320,7 +2360,7 @@ function setupAuditReminderTrigger() {
 
 var CORPUS_SHEET_ID = '16X-I4oT-W96XTwx1qs7ErqTAT6sJI7du3_vnYFp9MIo';
 var ARCHIVED_FOLDER_ID = '1j7HzWhwCFGCQyopxzKp7CL7tuyixuguG';
-// Published folder = KA_FOLDER_ID (defined at the top of this project).
+// Published folders = KA_FOLDER_IDS (defined at the top of this project).
 var KA_INDEX_TAB = 'ka_url_index';
 
 function _parseKaMetaLine(desc) {
@@ -2331,6 +2371,73 @@ function _parseKaMetaLine(desc) {
 function _parseArchivedStamp(desc) {
   var m = (desc || '').match(/^ARCHIVED:([^\n]*?) by ([^\n]*)$/m);
   return m ? { at: (m[1] || '').trim(), by: (m[2] || '').trim() } : { at: '', by: '' };
+}
+
+/** _listFolderDocs for every published KA folder, each Doc once. */
+function _listKaFolderDocs() {
+  var out = [], seen = {};
+  KA_FOLDER_IDS.forEach(function (id) {
+    _listFolderDocs(id).forEach(function (d) { if (!seen[d.docId]) { seen[d.docId] = true; out.push(d); } });
+  });
+  return out;
+}
+
+/** The KA folders a Doc is in now, comma-separated, for removeParents. */
+function _kaParentsOf(fileId) {
+  var f = Drive.Files.get(fileId, { supportsAllDrives: true, fields: 'parents' });
+  return (f.parents || []).map(function (p) { return p.id; })
+    .filter(function (id) { return KA_FOLDER_IDS.indexOf(id) !== -1; }).join(',');
+}
+
+/** Moves a Doc from the old "Published" folder to its team's folder. Returns true if it moved. */
+function _moveFromOldFolder(fileId, team) {
+  var f = Drive.Files.get(fileId, { supportsAllDrives: true, fields: 'parents' });
+  var inOld = (f.parents || []).some(function (p) { return p.id === KA_OLD_FOLDER_ID; });
+  if (!inOld) return false;
+  Drive.Files.update({}, fileId, null,
+    { addParents: kaFolderForTeam(team), removeParents: KA_OLD_FOLDER_ID, supportsAllDrives: true });
+  return true;
+}
+
+/**
+ * Run in the editor BEFORE moveKaDocsToTeamFolders: logs how many Docs in the
+ * old folder go to each new folder, and which ones have no team in their name.
+ * Changes nothing.
+ */
+function previewKaMove() {
+  var docs = _listFolderDocs(KA_OLD_FOLDER_ID), counts = { general: 0, ts: 0 }, noTeam = [];
+  docs.forEach(function (d) {
+    var team = TEAM_ALIASES[d.team] || d.team;
+    if (!team) noTeam.push(d.title);
+    if (kaFolderForTeam(team) === KA_TS_FOLDER_ID) counts.ts++; else counts.general++;
+  });
+  Logger.log('Docs in the old Published folder: ' + docs.length);
+  Logger.log('-> Published: General KAs: ' + counts.general);
+  Logger.log('-> Published: T&S KAs: ' + counts.ts);
+  Logger.log('No team in the file name (these go to General): ' + noTeam.length + (noTeam.length ? '\n  ' + noTeam.join('\n  ') : ''));
+}
+
+/**
+ * Run ONCE in the editor (after previewKaMove): moves every Doc from the old
+ * "Published" folder to "Published: General KAs" or "Published: T&S KAs" by the
+ * team in its file name. Doc IDs and links don't change. Stops before the 6-minute
+ * limit; if it says "left", run it again.
+ */
+function moveKaDocsToTeamFolders() {
+  var t0 = Date.now(), docs = _listFolderDocs(KA_OLD_FOLDER_ID), moved = { general: 0, ts: 0 }, errors = [];
+  for (var i = 0; i < docs.length; i++) {
+    if (Date.now() - t0 > 4.5 * 60 * 1000) break;
+    var d = docs[i], target = kaFolderForTeam(TEAM_ALIASES[d.team] || d.team);
+    try {
+      Drive.Files.update({}, d.docId, null,
+        { addParents: target, removeParents: KA_OLD_FOLDER_ID, supportsAllDrives: true });
+      if (target === KA_TS_FOLDER_ID) moved.ts++; else moved.general++;
+    } catch (e) { errors.push(d.title + ': ' + e.message); }
+  }
+  var left = _listFolderDocs(KA_OLD_FOLDER_ID).length;
+  Logger.log('moveKaDocsToTeamFolders: General ' + moved.general + ', T&S ' + moved.ts +
+    ', errors ' + errors.length + ', ' + left + ' left in the old folder' + (left ? ' (run it again)' : ' (done)'));
+  if (errors.length) Logger.log(errors.join('\n'));
 }
 
 function _listFolderDocs(folderId) {
@@ -2367,7 +2474,7 @@ function _writeTab(ss, name, header, rows) {
 
 function reconcileArchived() {
   var ss = SpreadsheetApp.openById(CORPUS_SHEET_ID);
-  var published = _listFolderDocs(KA_FOLDER_ID);
+  var published = _listKaFolderDocs();
   var archived = _listFolderDocs(ARCHIVED_FOLDER_ID);
   var pubIds = {}; published.forEach(function (d) { pubIds[d.docId] = d; });
   var arcIds = {}; archived.forEach(function (d) { arcIds[d.docId] = d; });
@@ -2460,7 +2567,7 @@ function archiveDocs(docIds) {
   (docIds || []).forEach(function (id) {
     try {
       Drive.Files.update({}, id, null,
-        { addParents: ARCHIVED_FOLDER_ID, removeParents: KA_FOLDER_ID, supportsAllDrives: true });
+        { addParents: ARCHIVED_FOLDER_ID, removeParents: _kaParentsOf(id), supportsAllDrives: true });
       try {
         var f = DriveApp.getFileById(id);
         f.setDescription((f.getDescription() || '').replace(/\nARCHIVED:[^\n]*/g, '') + '\nARCHIVED:' + when + ' by ' + who);
@@ -2482,7 +2589,7 @@ function handleArchive(req) {
   for (var i = 0; i < ids.length; i++) {
     var id = ids[i];
     try {
-      Drive.Files.update({}, id, null, { addParents: ARCHIVED_FOLDER_ID, removeParents: KA_FOLDER_ID, supportsAllDrives: true });
+      Drive.Files.update({}, id, null, { addParents: ARCHIVED_FOLDER_ID, removeParents: _kaParentsOf(id), supportsAllDrives: true });
       try { var f = DriveApp.getFileById(id); f.setDescription((f.getDescription() || '').replace(/\nARCHIVED:[^\n]*/g, '') + '\nARCHIVED:' + when + ' by ' + by); } catch (e) {}
       moved++;
     } catch (e) { errors.push(id + ': ' + e.message); }
