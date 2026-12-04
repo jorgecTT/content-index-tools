@@ -1,12 +1,21 @@
 /**
  * ================================================================
  * Content Audit — Corpus Sync  (Piece 1 of 2: the Drive→Sheet sync)
- * v1.7.0
+ * v1.7.1
  * ================================================================
  * Reads the HC + KA Google Docs and caches them into ONE Google Sheet.
  * NO AI, NO API key for Gemini — just Drive reads + Sheet writes.
  * (v1.5.x adds ONE outbound call to the Contentful Delivery API to
  *  fetch the language-agnostic article name; see below.)
+ *
+ * v1.7.1 changes (Dec 2026, the nightly sync finishes its work):
+ *   - Moving a Doc to another folder changes its "last updated" date, so after
+ *     the folder split every KA Doc looked changed and one run (4.5 minutes)
+ *     only got through about 20 of them. Now, when a run stops for time with
+ *     Docs left, it starts itself again a minute later until none are left
+ *     (at most NIGHTLY_CHAIN_MAX times).
+ *   - New Docs are read first, then the changed ones, so a new article never
+ *     waits behind a long line of re-reads.
  *
  * v1.7.0 changes (Dec 2026, KA folders split by team):
  *   - The KA Docs now live in "Published: General KAs" and "Published: T&S KAs".
@@ -244,13 +253,27 @@ function installNightlyTrigger() {
 /* ================================================================
  * THE NIGHTLY SYNC — refresh only the docs that changed.
  * ================================================================ */
-function nightlySync() {
+var NIGHTLY_CHAIN_MAX = 40;              // most times one night's sync may restart itself
+var NIGHTLY_CHAIN_PROP = 'NIGHTLY_CHAIN';
+
+function nightlySync() { runNightly_(false); }
+
+/** Started by nightlySync itself when it ran out of time with Docs left. */
+function nightlySyncContinue() { runNightly_(true); }
+
+function clearNightlyContinue_() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'nightlySyncContinue') ScriptApp.deleteTrigger(t);
+  });
+}
+
+function runNightly_(isContinuation) {
   var startTime = Date.now();
   var sheet = getSheet_();
   var known = loadExisting_(sheet);     // { docId: {rowIndex, lastUpdated} }
   var allFiles = listAllDocs_();
 
-  var toWrite = [];
+  var fresh = [], changed = [];
   var seen = {};
 
   allFiles.forEach(function (entry) {
@@ -258,10 +281,10 @@ function nightlySync() {
     seen[id] = true;
     var updated = entry.file.getLastUpdated().getTime();
     var prev = known[id];
-    if (!prev || Number(prev.lastUpdated) !== updated) {
-      toWrite.push(entry);              // new or changed
-    }
+    if (!prev) fresh.push(entry);                                   // new Doc
+    else if (Number(prev.lastUpdated) !== updated) changed.push(entry);
   });
+  var toWrite = fresh.concat(changed);  // new Docs first
 
   var written = 0, errors = 0, skipped = 0;
   for (var k = 0; k < toWrite.length; k++) {
@@ -287,8 +310,23 @@ function nightlySync() {
   removedIds.forEach(function (id) { writeOverflow_(sheet.getParent(), id, []); });
   var removed = removeIndices.length;
 
+  // Out of time with Docs left: start again in a minute, until none are left.
+  // Stops if a run wrote nothing (so it can never loop on a stuck Doc) or
+  // after NIGHTLY_CHAIN_MAX restarts.
+  var props = PropertiesService.getScriptProperties();
+  var runs = isContinuation ? Number(props.getProperty(NIGHTLY_CHAIN_PROP) || 0) : 0;
+  clearNightlyContinue_();
+  var again = skipped > 0 && written > 0 && runs < NIGHTLY_CHAIN_MAX;
+  if (again) {
+    props.setProperty(NIGHTLY_CHAIN_PROP, String(runs + 1));
+    ScriptApp.newTrigger('nightlySyncContinue').timeBased().after(60 * 1000).create();
+  } else {
+    props.deleteProperty(NIGHTLY_CHAIN_PROP);
+  }
+
   Logger.log('Nightly sync — written: ' + written + ', removed: ' + removed +
-             ', skipped (retry next run): ' + skipped + ', errors: ' + errors);
+             ', left: ' + skipped + (again ? ' (continues in a minute)' : skipped ? ' (retry next run)' : '') +
+             ', errors: ' + errors);
 }
 
 
