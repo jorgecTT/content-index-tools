@@ -1,5 +1,5 @@
 /**
- * KA Sync v2 — Google Apps Script backend (v2.10.0)
+ * KA Sync v2 — Google Apps Script backend (v2.11.0)
  *
  * PRODUCTION backend for the simplified architecture:
  *
@@ -26,6 +26,16 @@
  *   - "Current refresh" date uses Pacific time instead of UTC.
  *   - NEW: weekly Content Index audit (action 'audit'), written to the
  *     ka_audit tab, logged in ka_audit_log and emailed; weekly reminder.
+ *
+ * v2.11.0 (Dec 2026)
+ *   - A KA whose Doc is in the Archived folder ("Archived by mistake" in the
+ *     audit): Update now moves that Doc back to its team's folder and updates
+ *     it, instead of saying there is no Doc. "+ New" used to make a second Doc.
+ *   - ka_audit_log: its header had 8 status columns while each audit writes 10
+ *     ("Doc is empty" and "Doc missing gray KA info" were added in Oct 2026),
+ *     so the dashboard read the numbers under the wrong names. The header and
+ *     the older rows are fixed on the next audit, or now with
+ *     fixAuditLogHeader().
  *
  * v2.10.0 (Dec 2026)
  *   - The KA Docs now live in two folders, so the Trust & Safety KAs can have
@@ -224,7 +234,7 @@ var PAGE_HEADER_STYLE = { font: 'Montserrat', size: 8, color: '#999999' };
 
 // Dates written into Docs, the audit tab and emails.
 var LOCAL_TZ = 'America/Los_Angeles';
-var CODE_VERSION = '2.10.0';
+var CODE_VERSION = '2.11.0';
 var CODE_ACTIONS = ['checkKA', 'sync', 'archive', 'audit', 'auditDocs', 'weekly', 'version'];
 
 // The secret lives in Script Properties, never in the code.
@@ -293,6 +303,16 @@ function checkKA(req) {
   var match = findDocByKaIdOrUrl(req.kaId, req.url);
 
   if (match.status === 'NOT_FOUND') {
+    // Its Doc may be in the Archived folder: Update brings it back.
+    var arc = _findArchivedDoc(req.kaId, req.url);
+    if (arc) {
+      return {
+        ok: true, decision: 'update', archived: true,
+        docId: arc.docId,
+        docUrl: 'https://docs.google.com/document/d/' + arc.docId + '/edit',
+        storedTs: '', incomingTs: normalizeTimestamp(req.lastModified || ''),
+      };
+    }
     return { ok: true, decision: 'create' };
   }
   if (match.status === 'MULTIPLE') {
@@ -391,6 +411,13 @@ function handleSync(req, t0) {
   if (match.status === 'MULTIPLE') {
     return { ok: false, error: 'Multiple Docs match this KA — delete the duplicates.', code: 'MULTIPLE_MATCHES' };
   }
+  // No Doc in the published folders, but one in Archived: bring it back and
+  // update it, so the KA never ends up with two Docs.
+  var restored = false, arcDoc = null;
+  if (match.status === 'NOT_FOUND') {
+    arcDoc = _findArchivedDoc(req.kaId, canonicalUrl);
+    if (arcDoc) match = { status: 'FOUND', doc: DriveApp.getFileById(arcDoc.docId), matchedBy: 'archived' };
+  }
   if (match.status === 'NOT_FOUND') mode = 'create';
   else mode = 'update';
 
@@ -417,6 +444,7 @@ function handleSync(req, t0) {
     var file = DriveApp.getFileById(fileId);
     var oldFilename = file.getName();
     var audience = inferAudience(oldFilename) || req.audience || 'general';
+    if (arcDoc) { _restoreArchivedDoc(fileId, audience); restored = true; }
     filename = buildFilename(req.title, audience);
     // Previous refresh: from the description log (works even after the
     // convert replaces the doc's content), with the old header as fallback.
@@ -451,9 +479,10 @@ function handleSync(req, t0) {
   updateDescriptionLog(newFile, logEntry, req.kaId || '', canonicalUrl,
     normalizeTimestamp(req.lastModified || ''));
   nameCurrentVersion(fileId, (mode === 'create' ? 'Created ' : 'Sync ') + today);
+  if (restored) { try { reconcileArchived(); } catch (eRec) {} }
 
   return {
-    ok: true, mode: mode,
+    ok: true, mode: mode, restored: restored,
     docId: fileId,
     docUrl: 'https://docs.google.com/document/d/' + fileId + '/edit',
     filename: filename,
@@ -1284,9 +1313,68 @@ function _appendAuditLog(ss, now, by, req, result, pubDocCount) {
     sh.setFrozenRows(1);
     sh.getRange(1, 1, 1, 4 + keys.length).setFontWeight('bold');
   }
+  try { _fixAuditLogHeader(sh, keys); } catch (e) {}
   var inReports = 0;
   for (var i = 0; i < req.reports.length; i++) inReports += (req.reports[i].rows || []).length;
   sh.appendRow([now, by, inReports, pubDocCount].concat(keys.map(function (k) { return result.counts[k] || 0; })));
+}
+
+// The statuses each ka_audit_log row was written with, by how many it has.
+// "Doc is empty" was added on Oct 16, 2026 and "Doc missing gray KA info" on Oct 28.
+var AUDIT_LOG_OLD_KEYS = {
+  8: ['MISSING_DOC', 'ARCHIVED_BUT_ACTIVE', 'DUPLICATE_DOCS', 'OUTDATED', 'WRONG_TEAM', 'EXTRA_DOC', 'NO_META', 'OK'],
+  9: ['MISSING_DOC', 'ARCHIVED_BUT_ACTIVE', 'EMPTY_DOC', 'DUPLICATE_DOCS', 'OUTDATED', 'WRONG_TEAM', 'EXTRA_DOC', 'NO_META', 'OK'],
+};
+
+/**
+ * Makes the ka_audit_log header match the statuses the audit writes, and lines
+ * up the rows written when there were fewer statuses (a 0 goes under the ones
+ * that did not exist yet). Only the status columns (E on) are touched. Does
+ * nothing when the header is already right. Returns how many rows it moved.
+ */
+function _fixAuditLogHeader(sh, keys) {
+  var lastRow = sh.getLastRow();
+  if (lastRow < 1) return 0;
+  var width = Math.max(sh.getLastColumn() - 4, keys.length);
+  var range = sh.getRange(1, 5, lastRow, width);
+  var vals = range.getValues();
+  var trim = function (row) {
+    var r = row.map(function (x) { return x === null || x === undefined ? '' : x; });
+    while (r.length && String(r[r.length - 1]) === '') r.pop();
+    return r;
+  };
+  var oldKeys = trim(vals[0]).map(String);
+  if (oldKeys.join('|') === keys.join('|')) return 0;
+  var known = function (list) { return list.every(function (k) { return keys.indexOf(k) !== -1; }); };
+  var moved = 0;
+  var out = vals.map(function (row, i) {
+    var blank = keys.map(function () { return ''; });
+    while (blank.length < width) blank.push('');
+    if (i === 0) { keys.forEach(function (k, c) { blank[c] = k; }); return blank; }
+    var r = trim(row);
+    if (!r.length || r.length === keys.length) return row;
+    var from = AUDIT_LOG_OLD_KEYS[r.length] || (r.length === oldKeys.length && known(oldKeys) ? oldKeys : null);
+    if (!from || !known(from)) return row;
+    keys.forEach(function (k, c) { var at = from.indexOf(k); blank[c] = at === -1 ? 0 : r[at]; });
+    moved++;
+    return blank;
+  });
+  range.setValues(out);
+  sh.getRange(1, 1, 1, 4 + keys.length).setFontWeight('bold');
+  return moved;
+}
+
+/** Run in the editor to fix the ka_audit_log header now, without waiting for the next audit. */
+function fixAuditLogHeader() {
+  var sh = SpreadsheetApp.openById(CORPUS_SHEET_ID).getSheetByName(AUDIT_LOG_TAB);
+  if (!sh) { Logger.log('fixAuditLogHeader: no ' + AUDIT_LOG_TAB + ' tab'); return 'no tab'; }
+  var keys = AUDIT_STATUSES.map(function (s) { return s.key; });
+  var before = sh.getRange(1, 5, 1, Math.max(sh.getLastColumn() - 4, 1)).getValues()[0].filter(String).length;
+  var moved = _fixAuditLogHeader(sh, keys);
+  var msg = 'fixAuditLogHeader: status columns in the header ' + before + ' -> ' + keys.length + ', rows lined up: ' + moved +
+    (before === keys.length && !moved ? ' (it was already right)' : '');
+  Logger.log(msg);
+  return msg;
 }
 
 function _auditRecipients() {
@@ -2397,6 +2485,36 @@ function _moveFromOldFolder(fileId, team) {
   Drive.Files.update({}, fileId, null,
     { addParents: kaFolderForTeam(team), removeParents: KA_OLD_FOLDER_ID, supportsAllDrives: true });
   return true;
+}
+
+/**
+ * The Doc of this KA in the Archived folder, when there is exactly one
+ * (by KA number, or by article link when the Doc has no number). Else null.
+ */
+function _findArchivedDoc(kaId, url) {
+  var id = (kaId || '').toString().trim();
+  var slug = normalizeToSlugUrl(url || '');
+  var docs;
+  try { docs = _listFolderDocs(ARCHIVED_FOLDER_ID); } catch (e) { return null; }
+  var byId = [], byUrl = [];
+  for (var i = 0; i < docs.length; i++) {
+    var d = docs[i];
+    if (id && d.kaId && d.kaId === id) byId.push(d);
+    else if (!d.kaId && slug && d.url && normalizeToSlugUrl(d.url) === slug) byUrl.push(d);
+  }
+  if (byId.length === 1) return byId[0];
+  if (!byId.length && byUrl.length === 1) return byUrl[0];
+  return null;
+}
+
+/** Moves a Doc from Archived back to its team's folder and drops its "ARCHIVED:" stamp. */
+function _restoreArchivedDoc(fileId, team) {
+  Drive.Files.update({}, fileId, null,
+    { addParents: kaFolderForTeam(team), removeParents: ARCHIVED_FOLDER_ID, supportsAllDrives: true });
+  try {
+    var f = DriveApp.getFileById(fileId);
+    f.setDescription((f.getDescription() || '').replace(/\n*ARCHIVED:[^\n]*/g, ''));
+  } catch (e) {}
 }
 
 /**

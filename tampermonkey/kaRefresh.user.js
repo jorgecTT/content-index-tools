@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KA Refresh - Sync to Drive
 // @namespace    https://thumbtack.com/
-// @version      2.9.3
+// @version      2.9.4
 // @updateURL    https://raw.githubusercontent.com/jorgecTT/content-index-tools/main/tampermonkey/kaRefresh.user.js
 // @downloadURL  https://raw.githubusercontent.com/jorgecTT/content-index-tools/main/tampermonkey/kaRefresh.user.js
 // @description  One-click sync of the current Salesforce KA to its Google Doc, plus Update from Doc and ES Talking Points. Admin mode (Tampermonkey menu) adds batch refresh, the weekly audit, weekly report and Fix from audit. One script for the whole team.
@@ -98,6 +98,13 @@
  *   "Test 5" removed. The audit also records who last edited each KA in
  *   Salesforce (LastModifiedBy), shown in Fix from audit and the email.
  *
+ * v2.9.4 - Only the KA on screen is read. Salesforce keeps the other KAs you opened loaded
+ *   (hidden) in the same tab, and the reader could take the text of one of them (it kept the
+ *   longest) and save it under the name of the KA on screen. Now, when other KAs are loaded
+ *   and hidden, they are left out; if it can't tell which one is on screen, nothing is synced
+ *   and it asks you to open the Details tab or reload. With a single KA loaded nothing changes.
+ *   Fix from audit: "Archived by mistake" is fixed with Update (KA Sync 2.11.0 moves the Doc
+ *   back to its team's folder).
  * v2.9.3 - ES Talking Points: numbered steps and sub-items stay numbered and nested (as the
  *   dashboard now sends them), and the empty line the English leaves around a list is kept.
  * v2.9.2 - ES Talking Points: also copies the English spacing (line height and space between
@@ -132,7 +139,7 @@
   ];
   const AUDIENCES = ['Support Ops', 'GTM', 'Trust & Safety'];
   const KA_URL_PATTERN = /\/lightning\/r\/Knowledge__kav\//;
-  const SCRIPT_VERSION = '2.9.3';
+  const SCRIPT_VERSION = '2.9.4';
 
   const K_REVIEWER = 'KAR2_reviewer';
   const K_SECRET = 'KAR2_secret';
@@ -158,14 +165,86 @@
 
   console.log('[KA Refresh] v' + SCRIPT_VERSION + ' loaded' + (isAdmin() ? ' (admin mode)' : ''));
 
+  // Parts of the page that hold OTHER KAs (see _otherKas). While this is set,
+  // walkAll does not look inside them.
+  let _skipRoots = null;
+  let _manyKas = false;      // more than one KA is loaded in this tab
+  let _kaBlocked = false;    // ...and we could not tell which one is on screen
+  let _kaSkipped = false;    // ...and the hidden ones were left out of the last read
+
   function walkAll(root, callback, depth) {
     if (depth > 30 || !root) return;
     const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
     for (const el of all) {
+      if (_skipRoots && _skipRoots.some(r => r === el || r.contains(el))) continue;
       callback(el);
       if (el.shadowRoot) walkAll(el.shadowRoot, callback, depth + 1);
     }
   }
+
+  // --- ONLY THE KA ON SCREEN (v2.9.4) ----------------------------------------
+  // The Lightning console keeps the KAs you opened before loaded but hidden
+  // (display:none). Reading the whole page mixed them: the first Title found
+  // with the longest article text found, which can belong to two different KAs.
+  const _shown = el => !!(el && el.getClientRects && el.getClientRects().length);
+  const _parentOf = el => el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+
+  // The highest ancestor (or the element itself) that is display:none, or null.
+  function _hiddenTop(el) {
+    let top = null;
+    for (let cur = el, i = 0; cur && i < 300; cur = _parentOf(cur), i++) {
+      try { if (cur.nodeType === 1 && getComputedStyle(cur).display === 'none') top = cur; } catch (e) {}
+    }
+    return top;
+  }
+
+  // Every "Title" field on the page, and the hidden (display:none) container it
+  // sits in, if any (top = null when it is on screen).
+  function _titleFields() {
+    const out = [];
+    walkAll(document, (el) => {
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag !== 'RECORDS-RECORD-LAYOUT-ITEM' && tag !== 'LIGHTNING-OUTPUT-FIELD') return;
+      const lbl = (el.querySelector && el.querySelector('.test-id__field-label, .slds-form-element__label')) ||
+                  (el.shadowRoot && el.shadowRoot.querySelector('.test-id__field-label, .slds-form-element__label'));
+      const label = lbl ? (lbl.innerText || lbl.textContent || '').trim()
+                        : (tag === 'RECORDS-RECORD-LAYOUT-ITEM' ? (searchLabelInside(el.shadowRoot || el, 0) || '') : '');
+      if (label !== 'Title') return;
+      const val = (el.querySelector && el.querySelector('.test-id__field-value, .slds-form-element__static')) ||
+                  (el.shadowRoot && el.shadowRoot.querySelector('.test-id__field-value, .slds-form-element__static'));
+      const text = ((val || el).innerText || (val || el).textContent || '').trim();
+      if (!text || text === 'Title') return;   // still empty: not loaded yet
+      out.push({ el, top: (_shown(lbl) || _shown(val)) ? null : _hiddenTop(el) });
+    }, 0);
+    return out;
+  }
+
+  // Which parts of the page belong to other KAs (or other versions of this one).
+  //   no Title in a hidden container        -> nothing to skip (same as always)
+  //   a Title on screen + hidden ones       -> skip the hidden containers
+  //   no Title on screen, 1 hidden container -> one KA, another of its tabs is showing (same as always)
+  //   no Title on screen, 2+ hidden          -> blocked: can't tell which is ours, nothing must be synced
+  function _otherKas() {
+    const fields = _titleFields();
+    const roots = [];
+    fields.forEach((f) => { if (f.top && roots.indexOf(f.top) === -1) roots.push(f.top); });
+    if (!roots.length) return { many: false, blocked: false, roots: [] };
+    if (fields.some(f => !f.top)) return { many: true, blocked: false, roots };
+    if (roots.length > 1) return { many: true, blocked: true, roots: [] };
+    return { many: false, blocked: false, roots: [] };
+  }
+
+  // Runs fn reading only the KA on screen.
+  function _onlyThisKa(fn) {
+    const scope = _otherKas();
+    _manyKas = scope.many;
+    _kaBlocked = scope.blocked;
+    _kaSkipped = scope.roots.length > 0;
+    _skipRoots = scope.roots.length ? scope.roots : null;
+    try { return fn(scope); } finally { _skipRoots = null; _manyKas = false; }
+  }
+  const MANY_KAS_MSG = 'Other KAs are also loaded in this tab and I couldn\u2019t read the one on screen. ' +
+    'Nothing was synced. Open the Details tab and click again. If it happens again, reload the page.';
 
   function searchLabelInside(r, d) {
     if (d > 5 || !r) return null;
@@ -298,6 +377,7 @@
     walkAll(document, (el) => {
       if (simpleFields['Viewing Version By']) return;
       if ((el.tagName || '').toUpperCase() !== 'TR') return;
+      if (_manyKas && !_shown(el)) return;   // not the Versions tab of another KA
       const cells = [...el.children].map(c => (c.innerText || '').trim());
       const i = cells.findIndex(t => /\(viewing\)/i.test(t));
       if (i >= 0 && cells[i + 1] && !/\d{1,2}\/\d{1,2}\/\d{4}/.test(cells[i + 1])) simpleFields['Viewing Version By'] = cells[i + 1].split('\n')[0].slice(0, 120);
@@ -745,17 +825,20 @@
   let _busy = false;
 
   function _readKa() {
-    const simpleFields = extractSimpleFields();
-    const richFields = extractRichTextFields();
-    if (!simpleFields['Title'] && !simpleFields['Article Number']) return null;
-    return {
-      simpleFields, richFields,
-      title: simpleFields['Title'] || '',
-      kaId: simpleFields['Article Number'] || simpleFields['URL Name'] || '',
-      version: simpleFields['Version Number'] || '',
-      lastModified: formatLastModified(simpleFields),
-      url: toSlugUrl(simpleFields, location.href),
-    };
+    return _onlyThisKa((scope) => {
+      if (scope.blocked) return null;   // several KAs loaded and no way to tell which is on screen
+      const simpleFields = extractSimpleFields();
+      const richFields = extractRichTextFields();
+      if (!simpleFields['Title'] && !simpleFields['Article Number']) return null;
+      return {
+        simpleFields, richFields,
+        title: simpleFields['Title'] || '',
+        kaId: simpleFields['Article Number'] || simpleFields['URL Name'] || '',
+        version: simpleFields['Version Number'] || '',
+        lastModified: formatLastModified(simpleFields),
+        url: toSlugUrl(simpleFields, location.href),
+      };
+    });
   }
 
   // Lightning fills the page in pieces: wait until the title AND the article text are there.
@@ -763,9 +846,12 @@
   const _kaReady = ka => !!(ka && ka.title && _kaTextLen(ka) >= 40);
   async function _readKaReady(tries) {
     let ka = null;
+    let blocked = 0;
     for (let i = 0; i < (tries || 20); i++) {
       ka = _readKa();
       if (_kaReady(ka)) return ka;
+      blocked = _kaBlocked ? blocked + 1 : 0;
+      if (blocked >= 6) return null;   // several KAs loaded, none on screen: waiting won't change it
       await sleep(500);
     }
     return null;
@@ -775,11 +861,12 @@
   // version from the Versions tab, then go back to Details so the article text stays loaded.
   function _tabNamed(name) {
     let hit = null;
-    walkAll(document, (el) => {
+    _onlyThisKa(() => walkAll(document, (el) => {
       if (hit || !el.tagName) return;
+      if (_manyKas && !_shown(el)) return;   // the tab of the KA on screen
       const role = el.getAttribute && el.getAttribute('role');
       if ((role === 'tab' || el.tagName === 'A') && (el.innerText || '').trim() === name) hit = el;
-    }, 0);
+    }, 0));
     return hit;
   }
   async function _addVersionAuthor(ka) {
@@ -788,7 +875,7 @@
     if (!versions || !details) return ka;
     versions.click();
     let by = '';
-    for (let i = 0; i < 12 && !by; i++) { await sleep(400); by = extractSimpleFields()['Viewing Version By'] || ''; }
+    for (let i = 0; i < 12 && !by; i++) { await sleep(400); by = _onlyThisKa(() => extractSimpleFields())['Viewing Version By'] || ''; }
     details.click();
     const back = await _readKaReady(20);
     const out = back || ka;
@@ -820,7 +907,8 @@
     }
     if (result.ok) {
       setDoneStatus(
-        (result.mode === 'create' ? 'Created: ' : 'Updated: ') + (result.filename || ka.title),
+        (result.mode === 'create' ? 'Created: ' : 'Updated: ') + (result.filename || ka.title) +
+          (result.restored ? ' (moved back from the Archived folder)' : ''),
         result.docUrl || ''
       );
     } else {
@@ -840,7 +928,8 @@
       setStatus('loading', 'Reading KA fields\u2026');
       const ka = await _readKaReady(20);
       if (!ka) {
-        setStatus('error', 'The KA hasn\u2019t finished loading (no title or no article text yet). Nothing was synced. Wait a few seconds and try again.');
+        setStatus('error', (_kaBlocked || _kaSkipped) ? MANY_KAS_MSG
+          : 'The KA hasn\u2019t finished loading (no title or no article text yet). Nothing was synced. Wait a few seconds and try again.');
         return;
       }
 
@@ -1993,6 +2082,7 @@
   // Every flagged row of the last audit, with what the script can do about it.
   const FIX_ACTIONS = {
     'In Salesforce, no Doc': 'create', 'Outdated': 'update', 'Doc is empty': 'update', 'Extra Doc': 'archive',
+    'Archived by mistake': 'update',   // KA Sync 2.11.0 moves the Doc back to its team's folder
     // older audits wrote the sheet in Spanish
     'En Salesforce sin Doc': 'create', 'Desactualizado': 'update', 'Doc de más': 'archive',
   };
